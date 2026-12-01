@@ -2,39 +2,40 @@
 
 // Encryption of a jl file.
 //
-// v2 (current format): AES-256-GCM with a self-describing, extensible header.
+// New generation (currently version 2): AES-256-GCM. Every file starts with the
+// same 20-byte prefix, then the block that the version defines.
 //
 //   offset  size  field
+//   ---- 20-byte prefix, identical in every future version ----
 //   0       16    magic
-//   16       1    version
-//   17       1    cipher id
-//   18       1    kdf id
-//   19       1    flags
-//   20       2    header_len   total: fixed header + extension area
-//   22       2    ext_len
-//   24      12    kdf args     meaning depends on the kdf id
+//   16       1    version     layout of everything after the prefix
+//   17       1    flags       optional features of that version
+//   18       2    reserved    must be 0; global markers that do not fit flags
+//   ---- version 2 block ----
+//   20       1    cipher id   1 = AES-256-GCM
+//   21       1    kdf id      1 = scrypt
+//   22       2    padding     keeps the argument block aligned, written as 0
+//   24      12    kdf args    meaning depends on the kdf id
 //   36      16    salt
 //   52      12    nonce
-//   64       n    extension entries (tag: u16, payload_len: u16, payload)
-//   64+n     m    ciphertext
-//   ...     16    GCM tag
+//   64       n    ciphertext
+//   64+n    16    GCM tag
 //
-// The whole header, extension area included, is the AAD of the GCM message.
+// The whole 64-byte header is the AAD of the GCM message, so every field above
+// is authenticated.
 //
-// How to extend it, in order of preference:
-//  1. Metadata a reader may ignore: append an extension entry, set
-//     ENC_FLAG_EXTENSIONS and grow header_len. Older builds locate the
-//     ciphertext with header_len and skip what they do not know, so such files
-//     stay readable.
-//  2. A different cipher or KDF: new id in `cipher`/`kdf` plus its arguments in
-//     kdf_args. Older builds reject the file with "update jl" instead of
-//     misreading it.
-//  3. Anything that changes what the payload means (compression, per-record
-//     encryption, multiple keys): bump `version`, which is a new layout with
-//     its own read path; older formats stay readable.
+// Extending it:
+//  - Optional behaviour that a reader may ignore: a flag bit. A reader refuses
+//    unknown bits instead of guessing.
+//  - Metadata that fits neither flags nor the block: bump `version` and define
+//    a new block after the same 20-byte prefix.
+//  - Anything that changes what the payload means (compression, per-record
+//    encryption, multiple keys): also a new `version`.
+// In all cases an older build either reads the file correctly or refuses it
+// with "update jl"; it never misreads it.
 //
 // v1 (legacy format): AES-256-CBC with `key = SHA256(password)` and a constant
-//  IV. Read-only; the next save rewrites the file as v2.
+//  IV. Read-only; the next save rewrites the file as version 2.
 //
 // Both formats derive from `password_sha256`, the 32 bytes which are also what
 // `credential.jai` stores. That is what makes the silent upgrade possible: an
@@ -50,35 +51,29 @@ Enc_Version :: enum u8 {
 }
 
 Enc_Header :: struct {
-	magic      : [16]u8;
-	version    : u8;
-	cipher     : u8;
-	kdf        : u8;
-	flags      : u8;
-	// Total header size in bytes, including the optional extension area, and
-	// the size of that extension area. A reader locates the ciphertext with
-	// header_len, so a future version can append metadata without moving the
-	// payload.
-	header_len : u16;
-	ext_len    : u16;
+	magic    : [16]u8;
+	version  : u8;
+	flags    : u8;
+	reserved : u16;
+	cipher   : u8;
+	kdf      : u8;
+	padding  : u16;
 	// Arguments of the KDF, interpreted according to `kdf`. scrypt reads them
 	// as log2(N), r, p; a future Argon2id reads m_cost, t_cost, parallelism.
-	kdf_args   : [3]u32;
-	salt       : [16]u8;
-	nonce      : [12]u8;
+	kdf_args : [3]u32;
+	salt     : [16]u8;
+	nonce    : [12]u8;
 }
 
 ENC_SALT_SIZE  :: 16;
 ENC_NONCE_SIZE :: 12;
 ENC_TAG_SIZE   :: 16;
 
-// The extension area is a sequence of `tag: u16, payload_len: u16, payload`
-// entries, so a reader can skip one it does not understand.
-ENC_HEADER_MAX_SIZE :: 4096;
-
-// Header flags. Any other bit set is a format this build cannot interpret, and
-// the file must be rejected instead of guessed at.
-ENC_FLAG_EXTENSIONS :: 0x1;
+// Flags and reserved bits this build defines. Version 2 uses none of them, so
+// any bit set there means the file was written by a newer build, which must be
+// reported instead of guessed at.
+ENC_KNOWN_FLAGS :: 0x0;
+ENC_KNOWN_RESERVED :: 0x0;
 
 ENC_CIPHER_AES256GCM :: 1;
 ENC_KDF_SCRYPT       :: 1;
@@ -120,12 +115,12 @@ jl_encrypt :: (plain: []u8, password_sha256: [32]u8, allocator:=context.allocato
 
 	header : Enc_Header;
 	memcpy(header.magic.data, JL_ENC_V2_MAGIC.data, 16);
-	header.version    = xx Enc_Version.v2;
-	header.cipher     = ENC_CIPHER_AES256GCM;
-	header.kdf        = ENC_KDF_SCRYPT;
-	header.flags      = 0;
-	header.header_len = HEADER_SIZE;
-	header.ext_len    = 0;
+	header.version     = xx Enc_Version.v2;
+	header.flags       = 0;
+	header.reserved    = 0;
+	header.cipher      = ENC_CIPHER_AES256GCM;
+	header.kdf         = ENC_KDF_SCRYPT;
+	header.padding     = 0;
 	header.kdf_args[0] = ENC_SCRYPT_LOG2N;
 	header.kdf_args[1] = ENC_SCRYPT_R;
 	header.kdf_args[2] = ENC_SCRYPT_P;
@@ -229,34 +224,24 @@ derive_file_key :: (password_sha256: [32]u8, header: Enc_Header, outkey: *[32]u8
 jl_decrypt_v2 :: (body: []u8, password_sha256: [32]u8, allocator: Allocator) -> ([]u8, bool, Enc_Error) {
 	push_allocator(allocator);
 
-	FIXED_HEADER_SIZE :: size_of(Enc_Header);
-	if body.count < FIXED_HEADER_SIZE + ENC_TAG_SIZE return .{}, false, .malformed;
+	HEADER_SIZE :: size_of(Enc_Header);
+	if body.count < HEADER_SIZE + ENC_TAG_SIZE return .{}, false, .malformed;
 
 	header := cast(*Enc_Header)body.data;
 	if header.version != xx Enc_Version.v2 return .{}, false, .unsupported;
 	if header.cipher  != ENC_CIPHER_AES256GCM return .{}, false, .unsupported;
 	if header.kdf     != ENC_KDF_SCRYPT       return .{}, false, .unsupported;
 
-	// Unknown flag bits mean the file needs a newer jl. Guessing would risk
-	// misreading the payload, so refuse.
-	if (header.flags & ~ENC_FLAG_EXTENSIONS) != 0 return .{}, false, .unsupported;
-
-	header_size := xx header.header_len;
-	if header_size < FIXED_HEADER_SIZE || header_size > ENC_HEADER_MAX_SIZE return .{}, false, .malformed;
-	if header_size + ENC_TAG_SIZE > body.count return .{}, false, .malformed;
-
-	// The extension area is authenticated but not interpreted: everything from
-	// the end of the fixed header to `header_len` is skipped.
-	extension_size := xx header.ext_len;
-	if extension_size != header_size - FIXED_HEADER_SIZE return .{}, false, .malformed;
-	has_extensions := (header.flags & ENC_FLAG_EXTENSIONS) != 0;
-	if has_extensions != (extension_size > 0) return .{}, false, .malformed;
+	// A flag or reserved bit this build does not define means the file needs a
+	// newer jl. Guessing would risk misreading the payload, so refuse.
+	if (header.flags & ~ENC_KNOWN_FLAGS) != 0 return .{}, false, .unsupported;
+	if (header.reserved & ~ENC_KNOWN_RESERVED) != 0 return .{}, false, .unsupported;
 
 	key : [32]u8;
-	if !derive_file_key(password_sha256, header.*, *key) return .{}, false, .unsupported;
+	if !derive_file_key(password_sha256, header.*, *key) return .{}, false, .malformed;
 
-	cipher_len := body.count - header_size - ENC_TAG_SIZE;
-	cipher     := array_view(body, header_size, cipher_len);
+	cipher_len := body.count - HEADER_SIZE - ENC_TAG_SIZE;
+	cipher     := array_view(body, HEADER_SIZE, cipher_len);
 	tag        := array_view(body, body.count-ENC_TAG_SIZE, ENC_TAG_SIZE);
 
 	buffer := NewArray(cipher_len + 32, u8, false);
@@ -267,7 +252,7 @@ jl_decrypt_v2 :: (body: []u8, password_sha256: [32]u8, allocator: Allocator) -> 
 	EVP_DecryptInit_ex(ctx, null, null, key.data, header.nonce.data);
 
 	size : s32;
-	EVP_DecryptUpdate(ctx, null, *size, body.data, header_size); // header as AAD
+	EVP_DecryptUpdate(ctx, null, *size, body.data, HEADER_SIZE); // header as AAD
 	total := 0;
 	EVP_DecryptUpdate(ctx, buffer.data, *size, cipher.data, xx cipher.count);
 	total += size;
@@ -311,7 +296,7 @@ jl_decrypt_v1 :: (body: []u8, password_sha256: [32]u8, allocator: Allocator) -> 
 
 
 #run {
-	// The on-disk layout is a wire format: the fixed part of the header stays at 64 bytes.
+	// The on-disk layout is a wire format: header 64 bytes, prefix 20 of them.
 	assert(size_of(Enc_Header) == 64);
 }
 

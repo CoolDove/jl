@@ -82,11 +82,12 @@ time such a file is saved it is silently rewritten in the new format; no
 password re-entry is needed, and the stored key keeps working. Note that
 older jl builds cannot read files saved by this version.
 
-The header is self-describing (version, cipher, KDF and its parameters are
-stored in the file) and carries an authenticated extension area, so future
-features can add metadata that this version skips instead of misunderstanding.
-The layout and the rules for extending it are documented at the top of
-`src/crypto.jai`.
+The header is self-describing: a fixed 20-byte prefix (magic, version, flags,
+16 reserved bits) followed by a block that the version defines. Version 2 keeps
+the cipher id, the KDF id and its parameters, a random salt and a nonce there,
+and the whole header is authenticated. A build that meets a version, flag or
+cipher it does not know refuses the file instead of guessing. The layout and
+the rules for extending it are documented at the top of `src/crypto.jai`.
 
 - `jl --encrypt`
 
