@@ -188,8 +188,9 @@ main :: () {
 			print("Password:");
 			password_sha256 = sha256(read_pswd(allocator=temp));
 		}
-		data, decrypt_ok, version := jl_decrypt(xx file_content, password_sha256);
+		data, decrypt_ok, version, dec_error := jl_decrypt(xx file_content, password_sha256);
 		if !decrypt_ok {
+			if print_encryption_error(dec_error) exit(0);
 			if key_ok {
 				print_stored_key_error(credential_found);
 			} else {
@@ -615,13 +616,14 @@ operation_decrypt :: () {
 		password_sha256 = sha256(read_pswd(allocator=temp));
 	}
 
-	decrypted_data, dec_ok, _ := jl_decrypt(xx filecontent, password_sha256);
+	decrypted_data, dec_ok, _, dec_error := jl_decrypt(xx filecontent, password_sha256);
 	defer array_free(decrypted_data);
 	if !dec_ok {
+		if print_encryption_error(dec_error) return;
 		if key_ok {
 			print_stored_key_error(credential_found);
 		} else {
-			print("Wrong password!\n");
+			print("Wrong password, or the file is damaged.\n");
 		}
 		return;
 	}
@@ -655,9 +657,9 @@ operation_save_key :: () {
 	print("Password:");
 	key := sha256(read_pswd(allocator=temp));
 
-	decrypted_data, dec_ok, _ := jl_decrypt(xx filecontent, key);
+	decrypted_data, dec_ok, _, dec_error := jl_decrypt(xx filecontent, key);
 	if !dec_ok {
-		print("Wrong password!\n");
+		if !print_encryption_error(dec_error) print("Wrong password, or the file is damaged.\n");
 		return;
 	}
 	array_free(decrypted_data);
@@ -824,6 +826,24 @@ DONE);
 		}
 	}
 	print("The saved password is incorrect. Run `jl --save-key` to save a valid password again.\n");
+}
+
+// Prints a message for decryption failures that are not about the password, and
+// returns whether it did. A tag mismatch is left to the caller, because it can
+// mean either a wrong password or a damaged file.
+print_encryption_error :: (error: Enc_Error) -> bool {
+	if error == .unsupported {
+		print(#string DONE
+This jl file was written with an encryption format this build does not
+understand. Update jl to open it.
+DONE);
+		return true;
+	}
+	if error == .malformed {
+		print("This jl file looks damaged: the encryption header is inconsistent.\n");
+		return true;
+	}
+	return false;
 }
 
 sha256 :: (str: string) -> [32]u8 {

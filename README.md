@@ -82,6 +82,12 @@ time such a file is saved it is silently rewritten in the new format; no
 password re-entry is needed, and the stored key keeps working. Note that
 older jl builds cannot read files saved by this version.
 
+The header is self-describing (version, cipher, KDF and its parameters are
+stored in the file) and carries an authenticated extension area, so future
+features can add metadata that this version skips instead of misunderstanding.
+The layout and the rules for extending it are documented at the top of
+`src/crypto.jai`.
+
 - `jl --encrypt`
 
 To encrypt the jl file with a password. You will need to input the 
